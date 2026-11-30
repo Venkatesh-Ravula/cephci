@@ -1,8 +1,12 @@
-"""Write dashboard_endpoint.json after a cephadm deploy.
+"""Write the dashboard endpoint file after a cephadm deploy.
 
-The file is the handoff for ceph_dashboard_api_automation. It holds the live
-dashboard host and port plus the user and password this suite configured.
-Pytest reads it later; this module does not start pytest.
+The file is the handoff for a later pytest run. It holds the live dashboard
+host and port plus the user and password this suite configured. This module
+does not start pytest.
+
+A suite that deploys one cluster writes dashboard_endpoint.json. A suite that
+sets per-cluster-file writes dashboard_endpoint-<cluster>.json so a second
+cluster does not overwrite the first.
 
 When the suite omits the password, the password is taken from the bootstrap
 log (the value cephadm actually set), not from a built-in default.
@@ -104,6 +108,34 @@ def host_for_client(host, nodes):
     return host
 
 
+def _is_ipv4(value):
+    """True for a dotted IPv4 address without a port or prefix length."""
+    parts = str(value or "").split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        return all(0 <= int(part) <= 255 and str(int(part)) == part for part in parts)
+    except ValueError:
+        return False
+
+
+def mcm_host_for_client(host, nodes, installer_ip):
+    """Return an address MCM can open.
+
+    An IPv4 dashboard host is kept. A hostname is mapped with
+    ``host_for_client``. When that result is still a hostname, the installer
+    IP is used. The dashboard suite does not call this function.
+    """
+    if _is_ipv4(host):
+        return host
+    resolved = host_for_client(host, nodes)
+    if _is_ipv4(resolved):
+        return resolved
+    if installer_ip:
+        return installer_ip
+    return resolved
+
+
 def dashboard_url_from_services(services):
     """Return the dashboard URL from ``ceph mgr services`` JSON."""
     if not isinstance(services, dict):
@@ -139,9 +171,38 @@ def wait_until_usable(
         sleep(interval)
 
 
-def write_endpoint(log_dir, endpoint):
+def endpoint_filename(cluster_name=None):
+    """Return the endpoint file name for one cluster, or the single-cluster name.
+
+    ``cluster_name`` is set only when the suite asked for a per-cluster file.
+    The dashboard job reads the single-cluster name and must keep finding
+    ``dashboard_endpoint.json``.
+    """
+    if cluster_name is None or str(cluster_name).strip() == "":
+        return ENDPOINT_NAME
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(cluster_name).strip()).strip("._")
+    if not safe:
+        raise ValueError("cluster name has no usable characters")
+    return "dashboard_endpoint-%s.json" % safe
+
+
+def endpoint_cluster_name(config, ceph_cluster):
+    """Return the cluster name when this step writes a per-cluster file.
+
+    Returns None for the single-cluster dashboard suite. Raises ValueError
+    when per-cluster-file is set and the cluster has no name.
+    """
+    if not (config or {}).get("per-cluster-file"):
+        return None
+    name = getattr(ceph_cluster, "name", None) or (config or {}).get("cluster-name")
+    if not name:
+        raise ValueError("per-cluster-file is set but the cluster has no name")
+    return name
+
+
+def write_endpoint(log_dir, endpoint, cluster_name=None):
     """Write the endpoint file for the pytest subprocess. Mode 0600."""
-    path = os.path.join(log_dir, ENDPOINT_NAME)
+    path = os.path.join(log_dir, endpoint_filename(cluster_name))
     blob = json.dumps(endpoint, indent=2) + "\n"
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -198,7 +259,16 @@ def run(ceph_cluster, config, **kwargs):
                 raise
             LOG.info("Using the dashboard URL from the bootstrap log")
             host, port = parse_dashboard_url(banner["url"])
-        host = host_for_client(host, ceph_cluster.get_nodes())
+        nodes = ceph_cluster.get_nodes()
+        if config.get("use-installer-ip"):
+            host = mcm_host_for_client(
+                host, nodes, getattr(installer, "ip_address", None)
+            )
+            if not str(host or "").strip():
+                LOG.error("Dashboard host is empty")
+                return 1
+        else:
+            host = host_for_client(host, nodes)
 
         username = config.get("username") or config.get("initial-dashboard-user")
         password = config.get("password") or config.get("initial-dashboard-password")
@@ -215,6 +285,12 @@ def run(ceph_cluster, config, **kwargs):
             )
             return 1
 
+        try:
+            cluster_name = endpoint_cluster_name(config, ceph_cluster)
+        except ValueError as exc:
+            LOG.error("%s", exc)
+            return 1
+
         path = write_endpoint(
             log_dir,
             {
@@ -223,6 +299,7 @@ def run(ceph_cluster, config, **kwargs):
                 "username": username,
                 "password": password,
             },
+            cluster_name=cluster_name,
         )
         LOG.info(
             "Wrote dashboard endpoint host=%s port=%s user=%s",

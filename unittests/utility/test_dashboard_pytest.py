@@ -32,6 +32,8 @@ host_for_client = _EXPORT.host_for_client
 parse_bootstrap_banner = _EXPORT.parse_bootstrap_banner
 parse_dashboard_url = _EXPORT.parse_dashboard_url
 wait_until_usable = _EXPORT.wait_until_usable
+endpoint_cluster_name = _EXPORT.endpoint_cluster_name
+endpoint_filename = _EXPORT.endpoint_filename
 write_endpoint = _EXPORT.write_endpoint
 
 _BOOTSTRAP_LOG = """
@@ -161,6 +163,14 @@ def test_host_for_client_rewrites_hostname_to_ip():
 
     assert host_for_client("node1.example.com", [Node()]) == "10.1.2.3"
     assert host_for_client("10.9.9.9", [Node()]) == "10.9.9.9"
+    assert host_for_client("unknown.example", []) == "unknown.example"
+    assert _EXPORT.mcm_host_for_client("unknown.example", [], "192.168.0.5") == (
+        "192.168.0.5"
+    )
+    assert _EXPORT.mcm_host_for_client("10.9.9.9", [], "192.168.0.5") == "10.9.9.9"
+    assert _EXPORT.mcm_host_for_client("node1.example.com", [Node()], "192.168.0.5") == (
+        "10.1.2.3"
+    )
 
 
 def test_wait_until_usable_accepts_warn_and_rejects_persistent_err():
@@ -202,6 +212,27 @@ def test_write_endpoint_is_restricted(tmp_path):
     assert os.path.basename(path) == "dashboard_endpoint.json"
 
 
+def test_write_endpoint_names_each_cluster(tmp_path):
+    path = write_endpoint(
+        str(tmp_path),
+        {"host": "10.0.0.2", "port": 8443, "username": "admin", "password": "secret"},
+        cluster_name="ceph2",
+    )
+    assert os.path.basename(path) == "dashboard_endpoint-ceph2.json"
+    assert endpoint_filename(None) == "dashboard_endpoint.json"
+    assert endpoint_filename("ceph1") == "dashboard_endpoint-ceph1.json"
+
+    class Cluster:
+        def __init__(self, name):
+            self.name = name
+
+    assert endpoint_cluster_name({}, Cluster("ceph")) is None
+    named = endpoint_cluster_name({"per-cluster-file": True}, Cluster("ceph1"))
+    assert named == "ceph1"
+    with pytest.raises(ValueError, match="no name"):
+        endpoint_cluster_name({"per-cluster-file": True}, Cluster(None))
+
+
 def _bootstrap_args(suite):
     steps = suite["tests"][1]["test"]["config"]["steps"]
     for step in steps:
@@ -231,6 +262,60 @@ def test_deploy_suite_pins_dashboard_login_and_exports_endpoint():
         export = loaded["tests"][-1]["test"]
         assert export["module"] == "export_dashboard_endpoint.py"
         assert export["config"]["password"] == bootstrap["initial-dashboard-password"]
+        assert not export["config"].get("use-installer-ip")
+
+
+def _mcm_service_placement(suite, cluster, service):
+    steps = suite["tests"][1]["test"]["clusters"][cluster]["config"]["steps"]
+    for step in steps:
+        cfg = step["config"]
+        if cfg.get("command") == "apply" and cfg.get("service") == service:
+            return cfg["args"]["placement"]
+    raise AssertionError("%s placement missing" % service)
+
+
+def _mcm_bootstrap_args(suite, cluster):
+    steps = suite["tests"][1]["test"]["clusters"][cluster]["config"]["steps"]
+    for step in steps:
+        cfg = step["config"]
+        if cfg.get("command") == "bootstrap":
+            return cfg["args"]
+    raise AssertionError("bootstrap step missing")
+
+
+def test_mcm_deploy_suite_exports_each_cluster():
+    root = Path("suites")
+    suites = sorted(root.glob("*/mcm/deploy.yaml"))
+    assert [path.relative_to(root).parts[0] for path in suites] == [
+        "reef",
+        "squid",
+        "tentacle",
+        "umbrella",
+    ]
+    for path in suites:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        export = loaded["tests"][-1]["test"]
+        assert export["module"] == "export_dashboard_endpoint.py"
+        assert sorted(export["clusters"]) == ["ceph1", "ceph2"]
+        for cluster in ("ceph1", "ceph2"):
+            bootstrap = _mcm_bootstrap_args(loaded, cluster)
+            assert bootstrap["initial-dashboard-user"] == "admin"
+            assert bootstrap["initial-dashboard-password"] == "admin@123"
+            assert bootstrap["dashboard-password-noupdate"] is True
+            config = export["clusters"][cluster]["config"]
+            assert config["per-cluster-file"] is True
+            assert config["use-installer-ip"] is True
+            assert config["password"] == bootstrap["initial-dashboard-password"]
+            assert _mcm_service_placement(loaded, cluster, "node-exporter")["nodes"] == [
+                "*"
+            ]
+            assert _mcm_service_placement(loaded, cluster, "prometheus")["nodes"] == [
+                "node1"
+            ]
+        release = path.relative_to(root).parts[0]
+        conf = Path("conf") / release / "mcm" / "two-cluster.yaml"
+        clusters = yaml.safe_load(conf.read_text(encoding="utf-8"))["globals"]
+        assert [item["ceph-cluster"]["name"] for item in clusters] == ["ceph1", "ceph2"]
 
 
 def test_ensure_dashboard_venv_skips_install_when_present(tmp_path):
@@ -331,6 +416,62 @@ def test_run_falls_back_to_bootstrap_log(tmp_path):
     assert endpoint["username"] == "admin"
     assert endpoint["password"] == "generated-secret"
     assert not (tmp_path / "dashboard").exists()
+
+
+def test_run_keeps_unmatched_hostname_unless_mcm_asks_for_installer_ip(tmp_path):
+    services = json.dumps({"dashboard": "https://dashboard.example:8443/"})
+
+    class Node:
+        hostname = "node1.example.com"
+        shortname = "node1"
+        ip_address = "10.8.8.8"
+
+        @staticmethod
+        def exec_command(cmd):
+            return services, ""
+
+    class Cluster:
+        name = "ceph1"
+
+        @staticmethod
+        def get_nodes(role=None):
+            return [Node()]
+
+    dashboard_dir = tmp_path / "dashboard-job"
+    dashboard_dir.mkdir()
+    assert (
+        _EXPORT.run(
+            Cluster(),
+            {"health-wait-seconds": 0, "username": "admin", "password": "admin@123"},
+            run_config={"log_dir": str(dashboard_dir)},
+        )
+        == 0
+    )
+    dashboard_endpoint = json.loads(
+        (dashboard_dir / "dashboard_endpoint.json").read_text(encoding="utf-8")
+    )
+    assert dashboard_endpoint["host"] == "dashboard.example"
+
+    mcm_dir = tmp_path / "mcm-job"
+    mcm_dir.mkdir()
+    assert (
+        _EXPORT.run(
+            Cluster(),
+            {
+                "health-wait-seconds": 0,
+                "username": "admin",
+                "password": "admin@123",
+                "per-cluster-file": True,
+                "use-installer-ip": True,
+            },
+            run_config={"log_dir": str(mcm_dir)},
+        )
+        == 0
+    )
+    mcm_endpoint = json.loads(
+        (mcm_dir / "dashboard_endpoint-ceph1.json").read_text(encoding="utf-8")
+    )
+    assert mcm_endpoint["host"] == "10.8.8.8"
 
 
 def test_publish_dashboard_report_links_the_suite_page(tmp_path):
