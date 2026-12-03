@@ -1,0 +1,57 @@
+# Crimson OSD cluster with one spare data disk on each OSD host.
+#
+# o1.large is 2 vCPU. Crimson requires
+# (OSDs per host * crimson_cpu_num) < nproc, so the suite must deploy
+# only one OSD per host. The second volume stays unused for TC-02,
+# TC-03, and TC-07.
+#
+# /dev/vdb is the 1 MB cloud-init disk. The two data volumes appear
+# after it. The suite selects one disk of at least 5G and leaves the
+# other available.
+#
+# Suite: suites/umbrella/cephadm/tier1-crimson-bluestore-lvm.yaml
+
+globals:
+  - ceph-cluster:
+      name: ceph
+
+      node1:
+        disk-size: 15
+        no-of-volumes: 2
+        role:
+          - _admin
+          - installer
+          - mgr
+          - mon
+          - osd
+
+      node2:
+        disk-size: 15
+        no-of-volumes: 2
+        role:
+          - mgr
+          - mon
+          - osd
+
+      node3:
+        disk-size: 15
+        no-of-volumes: 2
+        role:
+          - mon
+          - osd
+          - rgw
+
+      node4:
+        disk-size: 15
+        no-of-volumes: 2
+        role:
+          - osd
+          - rgw
+
+      node5:
+        role:
+          - rgw
+
+      node6:
+        role:
+          - client
