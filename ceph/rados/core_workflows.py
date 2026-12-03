@@ -8217,7 +8217,8 @@ EOF"""
 
         Version-specific OSD config (based on ``self.rhbuild`` major):
           - RHCS >= 10.0 (Umbrella docs):
-              ``crimson_cpu_num`` (+ optional ``crimson_bluestore_num_threads``)
+              enable io_uring on OSD hosts, then ``crimson_cpu_num``
+              (+ optional ``crimson_bluestore_num_threads``)
           - RHCS 9.x (Tentacle / older option names):
               ``crimson_seastar_num_threads`` + ``crimson_alien_op_num_threads``
 
@@ -8250,6 +8251,7 @@ EOF"""
         ]
 
         if use_new_crimson_opts:
+            self._enable_io_uring_on_osd_hosts()
             crimson_cpu_num = kwargs.get(
                 "crimson_cpu_num", kwargs.get("crimson_seastar_num_threads", 1)
             )
@@ -8292,6 +8294,32 @@ EOF"""
             self.node.shell([cmd])
 
         log.info("Crimson pre-requisites setup completed.")
+
+    def _enable_io_uring_on_osd_hosts(self) -> None:
+        """Enable the io_uring reactor backend on OSD hosts.
+
+        Crimson uses io_uring by default. RHEL 10 lab images set
+        ``kernel.io_uring_disabled=2``, which blocks it for every process.
+        Set the sysctl to 0 only when it is not already 0. The change is
+        runtime-only and does not survive a reboot.
+        """
+        for host in self.ceph_cluster.get_nodes(role="osd"):
+            out, _ = host.exec_command(
+                cmd="sysctl -n kernel.io_uring_disabled", sudo=True
+            )
+            if isinstance(out, bytes):
+                current = out.decode().strip()
+            else:
+                current = str(out or "").strip()
+            if current == "0":
+                log.info("io_uring already enabled on %s", host.hostname)
+                continue
+            log.info(
+                "Enabling io_uring on %s (kernel.io_uring_disabled=%s)",
+                host.hostname,
+                current,
+            )
+            host.exec_command(cmd="sysctl -w kernel.io_uring_disabled=0", sudo=True)
 
     def _get_osd_objectstore_via_tell(self, osd_id) -> str:
         """
