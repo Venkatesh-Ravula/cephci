@@ -10,9 +10,9 @@
 #   objectstore: bluestore
 #   method: lvm
 #
-# conf: conf/umbrella/rgw/tier-1_rgw_crimson.yaml
-#   1 OSD volume per OSD host
-#   (OSDs_per_host * crimson_cpu_num) < nproc
+# Spare-disk conf: conf/umbrella/cephadm/tier1-crimson-spare-disk.yaml
+#   2 data volumes per OSD host. This spec consumes one and leaves one free.
+#   (OSDs_per_host * crimson_cpu_num) < nproc, so limit stays 1 on 2-vCPU VMs.
 #
 # Do not pass --custom-config crimson=true. IBM 10.0 has no separate
 # crimson image; the ceph-base image contains ceph-osd-crimson.
@@ -101,7 +101,8 @@ tests:
                     label: osd
                   spec:
                     data_devices:
-                      all: "true"
+                      size: "5G:"
+                      limit: 1
                     osd_type: crimson
                     objectstore: bluestore
                     method: lvm
