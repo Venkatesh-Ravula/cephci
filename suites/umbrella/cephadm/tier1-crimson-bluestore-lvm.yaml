@@ -1,18 +1,18 @@
-# Crimson OSD deploy via cephadm (BlueStore + LVM)
+# Crimson OSD deployment via cephadm. No RGW.
 #
-# TC-01 from the Crimson deployment test plan. Stops after the OSD is up
-# and metadata reports crimson + bluestore. Later test-plan cases are manual.
+# One cluster covers TC-01 through TC-08 and the orch apply CLI matrix.
+# Conf: conf/umbrella/cephadm/tier1-crimson-spare-disk.yaml
+# Each OSD host has two 15G data disks. TC-01 takes one disk per host.
+# TC-02, TC-03, and TC-07 take the disk that is still free.
+# limit 1 leaves that spare. It is not a CPU limit. On the 2-vCPU lab
+# shape, crimson_cpu_num 1 already allowed a second Crimson OSD.
 #
 # Doc: https://docs.ceph.com/en/latest/crimson/crimson/#deploying-crimson-osds
 #
-# Spec:
-#   osd_type: crimson
-#   objectstore: bluestore
-#   method: lvm
-#
-# Spare-disk conf: conf/umbrella/cephadm/tier1-crimson-spare-disk.yaml
-#   2 data volumes per OSD host. This spec consumes one and leaves one free.
-#   (OSDs_per_host * crimson_cpu_num) < nproc, so limit stays 1 on 2-vCPU VMs.
+# tc03-metadata and cli-negative assert the test-plan result. They fail
+# on the current build and do not abort the rest of the suite:
+#   IBMCEPH-23137  SeaStore metadata omits osd_objectstore
+#   IBMCEPH-23085  invalid CLI apply raises TypeError
 #
 # Do not pass --custom-config crimson=true. IBM 10.0 has no separate
 # crimson image; the ceph-base image contains ceph-osd-crimson.
@@ -76,67 +76,103 @@ tests:
         crimson_bluestore_num_threads: 6
 
   - test:
-      name: Deploy Crimson OSDs with BlueStore LVM
-      desc: osd_type=crimson objectstore=bluestore method=lvm
-      module: test_cephadm.py
+      name: TC-01 BlueStore LVM
+      desc: Deploy one Crimson BlueStore LVM OSD per host and run I/O
+      module: test_crimson_osd.py
       abort-on-fail: true
       config:
-        steps:
-          - config:
-              command: shell
-              args:
-                - ceph
-                - orch
-                - device
-                - ls
-                - --refresh
-          - config:
-              command: apply_spec
-              service: orch
-              validate-spec-services: true
-              specs:
-                - service_type: osd
-                  service_id: crimson_bluestore_lvm
-                  placement:
-                    label: osd
-                  spec:
-                    data_devices:
-                      size: "5G:"
-                      limit: 1
-                    osd_type: crimson
-                    objectstore: bluestore
-                    method: lvm
-          - config:
-              command: shell
-              args:
-                - ceph
-                - orch
-                - ps
-          - config:
-              command: shell
-              args:
-                - ceph
-                - osd
-                - stat
-          - config:
-              command: shell
-              args:
-                - ceph
-                - osd
-                - tree
-          - config:
-              command: shell
-              args:
-                - ceph-volume
-                - lvm
-                - list
+        step: tc01
 
   - test:
-      name: Verify Crimson OSD metadata
-      desc: Assert all OSDs report osd_type=crimson and osd_objectstore=bluestore
-      module: rados_prep.py
+      name: TC-08 Re-apply the same spec
+      desc: Re-apply the BlueStore LVM spec three times without new OSDs
+      module: test_crimson_osd.py
       abort-on-fail: true
       config:
-        verify-crimson-osds: true
-        expected_osd_type: crimson
-        expected_objectstore: bluestore
+        step: tc08
+
+  - test:
+      name: TC-05 Invalid objectstore
+      desc: Reject objectstore invalid_value and leave the OSD count unchanged
+      module: test_crimson_osd.py
+      abort-on-fail: true
+      config:
+        step: tc05
+        host: node4
+
+  - test:
+      name: TC-04 SeaStore raw rejected
+      desc: Reject SeaStore with method raw and leave the OSD count unchanged
+      module: test_crimson_osd.py
+      abort-on-fail: true
+      config:
+        step: tc04
+        host: node4
+
+  - test:
+      name: TC-06 Remove and redeploy
+      desc: Zap one BlueStore LVM OSD and redeploy it from the same spec
+      module: test_crimson_osd.py
+      abort-on-fail: true
+      config:
+        step: tc06
+        host: node4
+
+  - test:
+      name: TC-02 BlueStore raw
+      desc: Deploy Crimson BlueStore raw on node4 spare disk and run I/O
+      module: test_crimson_osd.py
+      abort-on-fail: true
+      config:
+        step: tc02
+        host: node4
+
+  - test:
+      name: TC-03 SeaStore LVM
+      desc: Deploy Crimson SeaStore LVM on node3 spare disk and run I/O
+      module: test_crimson_osd.py
+      abort-on-fail: true
+      config:
+        step: tc03
+        host: node3
+
+  - test:
+      name: TC-03 SeaStore metadata
+      desc: osd metadata must report osd_objectstore seastore (IBMCEPH-23137)
+      module: test_crimson_osd.py
+      abort-on-fail: false
+      config:
+        step: tc03-metadata
+
+  - test:
+      name: TC-07 Second Crimson OSD
+      desc: Add a BlueStore LVM OSD on node2 spare disk and run I/O
+      module: test_crimson_osd.py
+      abort-on-fail: true
+      config:
+        step: tc07
+        host: node2
+
+  - test:
+      name: CLI apply requires all-available-devices
+      desc: ceph orch apply osd without the flag returns the usage error
+      module: test_crimson_osd.py
+      abort-on-fail: true
+      config:
+        step: cli-usage
+
+  - test:
+      name: CLI invalid OSD spec
+      desc: Invalid CLI apply must return the spec validation text (IBMCEPH-23085)
+      module: test_crimson_osd.py
+      abort-on-fail: false
+      config:
+        step: cli-negative
+
+  - test:
+      name: CLI valid OSD combinations
+      desc: Schedule BlueStore LVM, BlueStore raw, and SeaStore LVM, then remove each service
+      module: test_crimson_osd.py
+      abort-on-fail: true
+      config:
+        step: cli-positive

@@ -5065,11 +5065,18 @@ EOF"""
         log.info(f"IP/CIDR : {ip} removed from blocklist successfully")
         return True
 
-    def get_daemon_metadata(self, daemon_type: str, daemon_id: str = None):
+    def get_daemon_metadata(
+        self, daemon_type: str, daemon_id: str = None, client_exec: bool = True
+    ):
         """
         Method to fetch the metadata for any daemon
         If daemon id is not provided, return complete output of
         ceph <daemon_type> metadata
+
+        Args:
+            client_exec: When true, run on the client node. Crimson checks pass
+                false so the command runs in the installer cephadm shell.
+
         Returns:
             metadata (List) -> If daemon_id is not provided
             metadata (Dict) -> If daemon_id is provided
@@ -5078,17 +5085,17 @@ EOF"""
         log.debug(f"Passed daemon type : {daemon_type}, Daemon ID : {daemon_id}")
         base_cmd = f"ceph {daemon_type} metadata"
         if daemon_id is None:
-            return self.run_ceph_command(cmd=base_cmd, client_exec=True)
+            return self.run_ceph_command(cmd=base_cmd, client_exec=client_exec)
 
         if daemon_type == "osd" and daemon_id is not None:
             return self.run_ceph_command(
-                cmd=f"{base_cmd} {daemon_type}.{daemon_id}", client_exec=True
+                cmd=f"{base_cmd} {daemon_type}.{daemon_id}", client_exec=client_exec
             )
 
         for _ in range(3):
             try:
                 out = self.run_ceph_command(
-                    cmd=f"{base_cmd} {daemon_id}", client_exec=True
+                    cmd=f"{base_cmd} {daemon_id}", client_exec=client_exec
                 )
                 break
             except Exception as e:
@@ -8326,10 +8333,12 @@ EOF"""
         Fall back for Crimson SeaStore OSDs that omit metadata osd_objectstore.
 
         Uses: ceph tell osd.<id> config get osd_objectstore
+
+        Runs in the installer cephadm shell. The client node has no ceph CLI.
         """
         out = self.run_ceph_command(
             cmd=f"ceph tell osd.{osd_id} config get osd_objectstore",
-            client_exec=True,
+            client_exec=False,
         )
         if isinstance(out, dict) and out.get("osd_objectstore"):
             return out["osd_objectstore"]
@@ -8344,6 +8353,9 @@ EOF"""
           - objectstore matches expected_objectstore when provided
             (metadata osd_objectstore, else `ceph tell osd.N config get`)
 
+        Commands run in the installer cephadm shell. The client node has no
+        ceph CLI.
+
         Args:
             expected_osd_type (str, optional): Expected osd_type. Default crimson.
             expected_objectstore (str, optional): Expected objectstore
@@ -8357,7 +8369,7 @@ EOF"""
         expected_objectstore = kwargs.get("expected_objectstore")
         osd_ids = kwargs.get("osd_ids")
 
-        metadata = self.get_daemon_metadata(daemon_type="osd")
+        metadata = self.get_daemon_metadata(daemon_type="osd", client_exec=False)
         if not metadata:
             raise Exception("No OSD metadata returned; cannot verify Crimson OSDs")
 
