@@ -318,6 +318,46 @@ def test_mcm_deploy_suite_exports_each_cluster():
         assert [item["ceph-cluster"]["name"] for item in clusters] == ["ceph1", "ceph2"]
 
 
+def test_mcm_single_deploy_suite_exports_one_cluster():
+    root = Path("suites")
+    suites = sorted(root.glob("*/mcm/deploy-single.yaml"))
+    assert [path.relative_to(root).parts[0] for path in suites] == [
+        "reef",
+        "squid",
+        "tentacle",
+        "umbrella",
+    ]
+    for path in suites:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        names = [item["test"]["name"] for item in loaded["tests"]]
+        assert names[-1] == "Export dashboard endpoint"
+        assert "clusters" not in loaded["tests"][1]["test"]
+        bootstrap = _bootstrap_args(loaded)
+        assert bootstrap["initial-dashboard-user"] == "admin"
+        assert bootstrap["initial-dashboard-password"] == "admin@123"
+        assert bootstrap["dashboard-password-noupdate"] is True
+        export = loaded["tests"][-1]["test"]
+        assert export["module"] == "export_dashboard_endpoint.py"
+        assert "clusters" not in export
+        config = export["config"]
+        assert config["use-installer-ip"] is True
+        assert not config.get("per-cluster-file")
+        assert config["password"] == bootstrap["initial-dashboard-password"]
+        steps = loaded["tests"][1]["test"]["config"]["steps"]
+        placements = {
+            step["config"]["service"]: step["config"]["args"]["placement"]["nodes"]
+            for step in steps
+            if step["config"].get("command") == "apply"
+            and step["config"].get("service") in ("prometheus", "node-exporter")
+        }
+        assert placements["node-exporter"] == ["*"]
+        assert placements["prometheus"] == ["node1"]
+        release = path.relative_to(root).parts[0]
+        conf = Path("conf") / release / "mcm" / "single-cluster.yaml"
+        clusters = yaml.safe_load(conf.read_text(encoding="utf-8"))["globals"]
+        assert [item["ceph-cluster"]["name"] for item in clusters] == ["ceph"]
+
+
 def test_ensure_dashboard_venv_skips_install_when_present(tmp_path):
     venv_python = tmp_path / ".venv" / "bin" / "python"
     venv_python.parent.mkdir(parents=True)
